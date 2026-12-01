@@ -43,8 +43,8 @@ const cEnd = html.indexOf('const EARLY_SETTLE_MS = 1200;');
 if (cStart < 0 || cEnd < 0) throw new Error('SRC_* consts not found');
 const consts = html.slice(cStart, cEnd + 'const EARLY_SETTLE_MS = 1200;'.length);
 
-const methods = ['srcProfile', '_srcFilterOn', '_srcClipOn', '_clipNativeBadMap', '_clipNativeBad', '_clipNativeSet', '_srcUnreach', '_kzWorkerOk', 'srcGroupOf', '_srcAdBad', 'srcTierRank', '_srcResRankOf', 'srcResRank', 'srcResLabel', 'srcTierLabel', 'srcTitle', '_resTagOf', '_srcResMemo', '_srcRealRes', '_srcResOf', '_srcSetRes', '_srcNoteRes',
-    '_srcReachClass', '_pickPreferred', '_autoPick', '_earlyPick', '_srcLogTag', '_failoverNext', '_isKzSource', '_srcLenId', '_srcLenPub', '_srcLenDem', 'srcLongSec', 'srcLenNote'];
+const methods = ['srcProfile', '_srcFilterOn', '_srcClipOn', '_clipNativeBadMap', '_clipNativeBad', '_clipNativeSet', '_srcUnreach', '_kzWorkerOk', 'srcGroupOf', '_srcAdBad', 'srcTierRank', '_srcResRankOf', 'srcResRank', 'srcResLabel', 'srcTierLabel', 'srcTitle', 'srcSpeedText', '_resTagOf', '_srcResLieLow', '_srcResMemo', '_srcRealRes', '_srcResOf', '_srcSetRes', '_srcNoteRes',
+    '_srcReachClass', '_pickPreferred', '_segSp', '_segFull', '_srcBetter', '_autoPick', '_autoPickIn', '_segPlan', '_earlyPick', '_srcLogTag', '_failoverNext', '_isKzSource', '_srcLenId', '_srcLenPub', '_srcLenDem', 'srcLongSec', 'srcLenNote'];
 const computed = ['playableSources', 'sourceGroups', 'availableSources', 'fastSources', 'slowSources'];
 let objSrc = '{\n';
 methods.forEach(n => { const m = extractMember(n); objSrc += '  ' + n + '(' + m.params + ') ' + m.body + ',\n'; });
@@ -628,6 +628,162 @@ console.log('[5b] 真实分辨率(4K/2K/1080P/720P/标清)');
     eq(vm._pickPreferred([p1080, p4k]).site_key, 'x1080', '自动选源:4K 只当 1080P 比,同档按延迟(4K 不自动抢)');
     const p720 = S('x720', 'direct', 200, 'ads', '720p', { vod_id: 3 });
     eq(vm._pickPreferred([p720, p4k]).site_key, 'x4k', '自动选源:4K(按 1080P 算)仍优先于 720P');
+
+    // 清单写的分辨率不可信的站(档案 resLie:如意 / 西瓜写 1080x608、实际多是 1080P):写的 1080P 以下不认,先按档案,播放实测后按画面
+    const master = (res, bw) => ['#EXTM3U', '#EXT-X-STREAM-INF:BANDWIDTH=' + bw + ',RESOLUTION=' + res, 'index.m3u8', ''].join(String.fromCharCode(10));
+    const ry = S('rycj', 'direct', 66, 'noburn', '1080p', { vod_id: 5 });
+    ry.site_profile.resLie = true;
+    vm._srcNoteRes(ry, master('1080x608', 800000));
+    eq(vm._srcRealRes(ry), null, '如意:清单写 1080x608 → 不记');
+    eq(vm.srcResLabel(ry), '1080P', '如意:先按档案显示 1080P,不再是标清');
+    vm._srcSetRes(ry, 1920, 800, 'play');
+    eq(vm.srcResLabel(ry), '1080P', '如意:播放实测 1920×800 → 1080P');
+    const ry2 = S('rycj', 'direct', 66, 'noburn', '1080p', { vod_id: 6 });
+    ry2.site_profile.resLie = true;
+    vm._srcSetRes(ry2, 1280, 720, 'play');
+    eq(vm.srcResLabel(ry2), '720P', '如意:真是 720P 的,播放实测照样显示 720P');
+    const ry3 = S('rycj', 'direct', 66, 'noburn', '1080p', { vod_id: 7 });
+    ry3.site_profile.resLie = true;
+    vm._srcNoteRes(ry3, master('2592x1080', 5000000));
+    eq(vm.srcResLabel(ry3), '2K', '写 1080P 及以上的照认(只会往低了写):2592×1080 → 2K');
+    const old = JSON.parse(ls.donggua_src_res || '{}');
+    old['rycj|8'] = { w: 1080, h: 608, from: 'm3u8', ts: Date.now() };
+    ls.donggua_src_res = JSON.stringify(old);
+    const { vm: vm3 } = mk({ ls });
+    const ry4 = S('rycj', 'direct', 66, 'noburn', '1080p', { vod_id: 8 });
+    ry4.site_profile.resLie = true;
+    eq(vm3.srcResLabel(ry4), '1080P', '以前本机记下的「清单写 1080x608」不再显示标清');
+    vm3._srcSetRes(ry4, 1920, 1080, 'play');
+    eq(vm3._srcRealRes(ry4) && vm3._srcRealRes(ry4).from, 'play', '播放实测能盖掉以前记的假值');
+    const plain = S('myzy2', 'direct', 66, 'ads', '1080p', { vod_id: 9 });
+    vm._srcNoteRes(plain, master('1080x608', 800000));
+    eq(vm.srcResLabel(plain), '标清', '没标 resLie 的站照旧信清单(真是 1080x608 的就是标清)');
+}
+
+console.log('[11] 补齐线路 _srcFill(别的词顺带搜出来的卡 / 没搜全就开了 / 继续观看的旧快照)');
+{
+    const fnStart = html.indexOf('function splitSameNameWorks(');
+    const split = new Function('SRC_TIER_RANK', html.slice(fnStart, matchBrace(html, html.indexOf('{', fnStart)) + 1) + '\nreturn splitSameNameWorks;')({ clean: 0, noburn: 1, insert: 2, unknown: 3, ads: 4 });
+    const fill = extractMember('_srcFill');
+    const esList = [];
+    class FakeES {
+        constructor(url) { this.url = url; this.ls = {}; this.closed = false; esList.push(this); }
+        addEventListener(n, f) { (this.ls[n] = this.ls[n] || []).push(f); }
+        close() { this.closed = true; }
+        send(items) { if (this.onmessage) this.onmessage({ data: JSON.stringify(items) }); }
+        done() { (this.ls.done || []).forEach(f => f({})); }
+    }
+    const env = new Function('splitSameNameWorks', 'EventSource', 'console', 'setTimeout',
+        'let _navSeq = 1; const o = { _srcFill(' + fill.params + ') ' + fill.body + ' }; return { o, setNav(v) { _navSeq = v; } };')(split, FakeES, { log() { } }, () => 0);
+    const eps = (k, n) => Array.from({ length: n }, (_, i) => '第' + (i + 1) + '集$https://' + k + '.example/' + (i + 1) + '.m3u8').join('#');
+    const it = (k, vid, o) => Object.assign({ site_key: k, site_name: k.toUpperCase(), vod_id: vid, vod_name: '大秦赋', vod_year: '2020', type_name: '国产剧', vod_play_url: eps(k, 78) }, o || {});
+    const mkApp = (srcs) => {
+        const g = { name: '大秦赋', sources: srcs.map(x => Object.assign({}, x, { latency: 300, _testType: 'proxy' })) };
+        const app = Object.assign(Object.create(env.o), { currentGroup: g, tested: [], live: 0, maxLive: 0, hold: false, _isKzSource: x => /^kz_/.test(x.site_key) });
+        app._srcTestOne = function (src) { this.tested.push(src.site_key); this.live++; this.maxLive = Math.max(this.maxLive, this.live); const done = () => { this.live--; src.latency = 200; }; if (this.hold) return new Promise(r => { (this.waits = this.waits || []).push(() => { done(); r(); }); }); done(); return Promise.resolve(); };
+        return app;
+    };
+    {
+        const app = mkApp([it('bfzy', 6544), it('lzi', 6881)]);
+        const before = app.currentGroup.sources.slice();
+        app._srcFill('card');
+        const es = esList[esList.length - 1];
+        ok(/\/api\/search\?wd=%E5%A4%A7%E7%A7%A6%E8%B5%8B&stream=true/.test(es.url), '按卡片自己的片名流式搜(不是搜索框里的词)');
+        es.send([it('ffzy', 1), it('wsyzy', 2), Object.assign(it('x', 9), { vod_name: '庆余年' }), it('rycj', 3)]);
+        const keys = app.currentGroup.sources.map(x => x.site_key);
+        eq(keys.join(','), 'bfzy,lzi,ffzy,wsyzy,rycj', '同名同一部缺的站追加在后面;别的片名(庆余年)不进');
+        ok(before.every((x, i) => app.currentGroup.sources[i] === x && x.latency === 300), '已有线路(含在播的)一条不动');
+        eq(app.tested.join(','), 'ffzy,wsyzy,rycj', '只测新加的');
+        ok(app.currentGroup.sources.slice(2).every(x => x.latency === 200 && x._useProxy === false), '新加的测完就有结果(测之前标「测速中」不显示)');
+        const old = (k, i) => Object.assign(it(k, 100 + i), { vod_year: '2009', vod_play_url: eps(k, 40) });
+        // mdzy 同时有两部(2020 / 78 集、2009 / 40 集)= 拆作品的证据:2009 那部(mdzy 的旧版 + o1 / o2)是另一张卡
+        es.send([Object.assign(it('ffzy', 77)), it('mdzy', 4), old('mdzy', 9), old('o1', 1), old('o2', 2), it('kz_qx', 6)]);
+        eq(app.currentGroup.sources.map(x => x.site_key).join(','), 'bfzy,lzi,ffzy,wsyzy,rycj,mdzy', '下一批再并:已有的站不重复加;另一部同名作品(2009 年、40 集)不并进来;番剧规则源不并');
+        ok(app.currentGroup.sources.find(x => x.site_key === 'mdzy').vod_year === '2020', '同一个站两部都有:并进来的是同一部(2020)那条');
+        const card = split(app.currentGroup.sources.concat([old('o4', 4)])).find(w => w.items.some(x => x.site_key === 'bfzy'));
+        ok(card && card.items.some(x => x.site_key === 'o4'), '(只有一个站的不同版本,搜索页本来也放在同一张卡里 —— 补齐和搜索页一致)');
+        es.done();
+        ok(es.closed, '搜完就关');
+    }
+    {
+        const app = mkApp([it('bfzy', 6544), it('lzi', 6881)]);
+        app._srcFill('card');
+        const es = esList[esList.length - 1];
+        env.setNav(2);
+        es.send([it('ffzy', 1)]);
+        env.setNav(1);
+        ok(app.currentGroup.sources.length === 2 && es.closed, '换剧了:不并、关掉搜索');
+        const app2 = mkApp([it('bfzy', 6544)]);
+        app2._srcFill('card');
+        const es2 = esList[esList.length - 1];
+        app2.currentGroup.sources = [it('bfzy', 6544), it('ffzy', 1), it('wsyzy', 2)];
+        es2.send([it('rycj', 3)]);
+        ok(app2.currentGroup.sources.length === 3 && es2.closed, '刷新线路换了整个列表(它自己是全的):这边作罢');
+    }
+    {
+        const app = mkApp([it('bfzy', 6544)]);
+        app.hold = true;
+        app._srcFill('history');
+        const es = esList[esList.length - 1];
+        es.send(['a', 'b', 'c', 'd', 'e', 'f', 'g'].map((k, i) => it('s' + k, i + 1)));
+        ok(app.tested.length === 4 && app.maxLive === 4, '新加的一次最多测 4 条', app.tested);
+        while (app.waits && app.waits.length) app.waits.shift()();
+        await new Promise(r => setTimeout(r, 0));
+        while (app.waits && app.waits.length) app.waits.shift()();
+        await new Promise(r => setTimeout(r, 0));
+        ok(app.tested.length === 7 && app.maxLive === 4, '一条测完补下一条,全部测完', app.tested);
+    }
+    {
+        const od = extractMember('openDetail').body, ph = extractMember('playFromHistory').body;
+        ok(/const fillWanted = !!\(group && group\.name && !group\._isLive && !group\._offlineCtx &&\s*\(String\(group\.name\)\.trim\(\) !== String\(this\.keyword \|\| ''\)\.trim\(\) \|\| this\._evtSource\)\)/.test(od) &&
+            od.indexOf('const fillWanted') < od.indexOf('this._cancelDeepLink(true)'), 'openDetail:卡片名和搜索词不一样、或搜索还没到齐 → 要补齐(在作废深链之前判)');
+        ok(/if \(fillWanted\) this\._srcFill\('card'\);/.test(od) && od.indexOf("this._srcFill('card')") > od.indexOf("this.currentGroup.sources.forEach(s => { s.latency = '...'; });"), 'openDetail:换成新线路对象、套完缓存以后才开始补齐');
+        ok(/跳过重测'\);\s*\/\/[^\n]*\n\s*this\._srcFill\('history'\);/.test(ph), '继续观看:快照 24 小时内不重测时,按片名补齐缺的线路');
+    }
+}
+
+// ===== 12. 视频速度为主的选线(_pickPreferred / _autoPick / _earlyPick ⓪ / _segPlan) =====
+console.log('[12] 视频速度为主的选线');
+{
+    const { vm } = mk();
+    // kbps / need:1 小时内测过的视频速度(need = 这条线路的码率 KB/s)
+    const V = (key, tt, lat, tier, kbps, need, res, extra) => S(key, tt, lat, tier, res || '1080p', Object.assign(kbps == null ? {} : { _segKBps: kbps, _segNeed: need || 250, _slow: kbps < (need || 250) * 1.3 }, extra || {}));
+    const pk = (arr) => { const p = vm._pickPreferred(arr); return p && p.site_key; };
+    eq(pk([V('wm', 'direct', 80, 'ads', 3000, 300), V('cl', 'direct', 300, 'clean', 600, 300)]), 'wm', '无广告的只有 2 倍码率、有水印的 10 倍 → 挑有水印的(视频速度为主)');
+    eq(pk([V('wm', 'direct', 80, 'ads', 9000, 300), V('cl', 'direct', 300, 'clean', 1050, 300)]), 'cl', '都够快(≥码率×3.4,封顶 4 倍算一样快)→ 挑无广告的');
+    eq(pk([V('wm', 'direct', 80, 'ads', 1000, 400), V('cl', 'direct', 300, 'clean', 900, 400)]), 'cl', '都不够快、差不到 15% → 按分级挑无广告的');
+    eq(pk([V('a', 'direct', 80, 'ads', 1000, 500), V('b', 'direct', 300, 'ads', 900, 200)]), 'b', '按「速度 ÷ 码率」比:900K/s 码率 200 胜 1000K/s 码率 500');
+    eq(pk([V('u', 'direct', 60, 'ads'), V('m', 'direct', 900, 'ads', 2000, 400)]), 'm', '同分级:测过、够快的胜没测过的(没测过的延迟低也不换,起播前不用等测)');
+    eq(pk([V('u', 'direct', 60, 'clean'), V('m', 'direct', 900, 'ads', 2000, 400)]), 'u', '没测过的分级更好:照样挑它(起播前的闸再测)');
+    eq(pk([V('m', 'direct', 2500, 'ads', 2000, 400), V('f', 'direct', 60, 'ads')]), 'm', '测过速度的不受延迟相对窗口限制(2500ms 清单、视频够快 → 照样能挑)');
+    eq(pk([V('m', 'direct', 3100, 'ads', 2000, 400), V('f', 'direct', 60, 'ads')]), 'f', '测过速度的清单 ≥3 秒:不进候选(清单打不开起播就慢)');
+    eq(pk([V('m1', 'direct', 100, 'ads', 1200, 400), V('m2', 'direct', 600, 'ads', 1350, 400)]), 'm2', '差不多快(15% 内)、分级一样:速度快的在前,再看延迟');
+    eq(pk([V('a', 'direct', 100, 'ads'), V('b', 'direct', 300, 'ads')]), 'a', '都没测过:和以前一样按延迟');
+    const ap = (arr, mc) => { const p = vm._autoPick(arr, mc || 2); return p && p.site_key; };
+    eq(ap([V('s1', 'direct', 80, 'clean', 200, 250), V('s2', 'direct', 300, 'ads', 400, 250), V('p', 'proxy', 50, 'clean', 5000, 250)]), 's2', '视频慢的先不挑;仍不越档(代理档再快也不越过直连档)');
+    eq(ap([V('s1', 'direct', 80, 'clean', 200, 250), V('s2', 'direct', 300, 'ads', 250, 250)]), 's2', '直连全慢:挑慢里最快的');
+    // ⓪ 打开剧时视频速度已经在缓存里:够快的那条马上起播,不等延迟测完
+    const r0 = vm._earlyPick([V('cl', 'direct', 900, 'clean', 2000, 400), S('x', undefined, '...', 'ads'), S('y', undefined, '...', 'insert')], 10, 600, 2);
+    eq(r0 && r0.src.site_key, 'cl', '⓪ 无广告线路视频够快(清单 900ms)、还在测的只是含广告的 → 马上起播');
+    eq(vm._earlyPick([V('wm', 'direct', 900, 'ads', 2000, 400), S('x', undefined, '...', 'clean')], 10, 600, 2), null, '⓪ 够快的是有水印的、还有无广告的在测 → 先等');
+    const r0b = vm._earlyPick([V('wm', 'direct', 900, 'ads', 2000, 400), Object.assign(S('x', undefined, '...', 'clean'), { site_profile: { tier: 'clean', res: '', geo: 1, note: '', codec: '' } })], 10, 600, 2);
+    eq(r0b && r0b.src.site_key, 'wm', '⓪ 还在测的无广告线路标了海外受限 → 不等它');
+    eq(vm._earlyPick([V('cl', 'direct', 900, 'clean', 700, 400), S('x', undefined, '...', 'ads')], 10, 600, 2), null, '⓪ 只有 1.75 倍码率(不够快)→ 不提前,照旧按延迟规则');
+    // _segPlan:起播前还要测谁
+    const plan = (arr, fastest, mc) => { const r = vm._segPlan(arr, mc || 1, fastest, new Set()); return [r.best && r.best.site_key, r.todo.map(s => s.site_key).join(','), r.pend]; };
+    const L = [V('cl', 'direct', 300, 'clean'), V('wm', 'direct', 80, 'ads', 3000, 300), V('in', 'direct', 120, 'insert')];
+    eq(plan(L, false).join('|'), 'cl|cl|false', '平常:挑出来的没测过 → 测它(有测过不慢的 wm 垫底,不顺带测下一条)');
+    eq(plan([V('cl', 'direct', 300, 'clean'), V('in', 'direct', 120, 'insert')], false).join('|'), 'cl|cl,in|false', '平常:没有测过的垫底 → 顺带测下一条候选');
+    eq(plan([V('cl', 'direct', 300, 'clean', 800, 400), V('in', 'direct', 120, 'insert')], false).join('|'), 'cl||false', '平常:挑出来的测过、不慢(2 倍)→ 谁都不测');
+    eq(plan([V('cl', 'direct', 300, 'clean', 800, 400), V('c2', 'direct', 120, 'clean'), V('in', 'direct', 120, 'insert')], true).join('|'), 'cl|c2,in|false', '自动选最快:挑出来的只有 2 倍 → 同档没测过的都测(分级好的在前)');
+    eq(plan([V('wm', 'direct', 300, 'ads', 2000, 400), V('cl', 'direct', 120, 'clean'), V('w2', 'direct', 100, 'ads')], true).join('|'), 'cl|cl,w2|false', '自动选最快:没测过的无广告排第一(它就是挑出来的);它还没测过,同档没测过的也排上(它测完够快就不等别的)');
+    eq(plan([V('cl', 'direct', 300, 'clean', 2000, 400), V('c2', 'direct', 120, 'clean'), V('wm', 'direct', 100, 'ads')], true).join('|'), 'cl||false', '自动选最快:无广告够快 → 谁都不测、不等');
+    eq(plan([V('cl', 'direct', 300, 'clean', 2000, 400), S('x', undefined, '...', 'ads')], true).join('|'), 'cl||false', '自动选最快:还在测的分级不比它好 → 不等');
+    eq(plan([V('wm', 'direct', 300, 'ads', 2000, 400), S('x', undefined, '...', 'clean')], true).join('|'), 'wm||true', '自动选最快:还在测的是无广告的 → 等它(pend)');
+    eq(plan([V('wm', 'direct', 300, 'ads', 2000, 400), Object.assign(S('x', undefined, '...', 'clean'), { site_profile: { tier: 'clean', res: '', geo: 1, note: '', codec: '' } })], true).join('|'), 'wm||false',
+        '自动选最快:还在测的无广告线路标了海外受限 → 不等(和 ⓪ 一样;实测电影天堂让起播多等了 3.5 秒)');
+    eq(plan([V('p', 'proxy', 300, 'clean', 2000, 400), S('x', undefined, '...', 'ads')], true).join('|'), 'p||true', '自动选最快:挑出来的是代理档 → 还在测的可能测出直连,等');
+    eq(plan([V('k', 'kz', 900, 'clean', null, null, '1080p', { site_key: 'kz_moonci' }), V('a', 'direct', 3500, 'ads'), V('srv', 'server', 100, 'clean')], true, 3).join('|'), 'kz_moonci||false', '番剧源 / 清单 ≥3 秒 / 服务器档:测不了,不测');
 }
 
 console.log('\n' + (fail ? 'FAILED' : 'ALL PASSED') + ': ' + pass + ' passed, ' + fail + ' failed');
