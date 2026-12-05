@@ -45,6 +45,9 @@
     }
 
     function getJ(url, ms) { return TV.http(url, { timeout: ms || 10000 }); }
+    // main 没有开放访问(OPEN_ACCESS):没有访客,也没有 2K / 4K 会员门槛 —— 后台测速 / 自动选最快 / 手选线路里的判断都按「会员、不锁」走
+    function isGuest() { return false; }
+    function hdLocked() { return false; }
     function postJ(url, body, ms) { return TV.http(url, { method: 'POST', body: body || {}, timeout: ms || 10000 }); }
     // 并发池:同时最多 limit 个(老盒子连接数少、CPU 慢)。worker 返回 Promise;单个失败不影响其余
     function pool(items, limit, worker) {
@@ -681,13 +684,59 @@
         return catRows(cat).map(function (r) { return { k: r.k, label: r.label, opts: r.opts.map(function (x) { return { v: x.v, t: x.t }; }) }; });
     };
 
+    // ---------- 豆瓣评分(和网页版同一个接口,服务器从资源站攒的,不问豆瓣) ----------
+    var dbsMem = {}, dbsWait = [], dbsTimer = null, dbsOff = false;
+    function dbsKey(c) { return c.title + '|' + c.year + '|' + (c.media === 'movie' ? 'movie' : 'tv'); }
+    function dbsBadge(s) { return s > 0 ? '豆 ' + Number(s).toFixed(1) : ''; }
+    // 一批卡片(kind: 'tmdb')→ 有分的改 badge 并回调 cb(第几张, 文字, 卡片);攒 0.4 秒一起问
+    api.scoreCards = function (items, cb) {
+        TV.each(items, function (c, i) {
+            if (!c || c.kind !== 'tmdb' || !c.title) return;
+            var k = dbsKey(c);
+            var m = dbsMem[k];
+            if (m && m.s > 0) {   // 问过了;这张卡可能是问到之前建的
+                if (c.badge !== dbsBadge(m.s)) { c.badge = dbsBadge(m.s); try { cb(i, c.badge, c); } catch (e) { } }
+                return;
+            }
+            if (dbsOff || (m && m.t > now())) return;
+            dbsWait.push({ k: k, c: c, i: i, cb: cb });
+        });
+        if (dbsWait.length && !dbsTimer) dbsTimer = setTimeout(dbsFlush, 400);
+    };
+    function dbsFlush() {
+        dbsTimer = null;
+        var q = dbsWait.splice(0, 120);
+        if (dbsWait.length) dbsTimer = setTimeout(dbsFlush, 300);
+        var body = q.map(function (x) { return [x.c.title, x.c.year || '', x.c.media === 'movie' ? 'movie' : 'tv']; });
+        TV.http('/api/scores', { method: 'POST', body: { items: body }, noAuth: true, timeout: 12000 }).then(function (d) {
+            var s = (d && d.s) || [];
+            TV.each(q, function (x, i) {
+                if (!(s[i] > 0)) { dbsMem[x.k] = { s: 0, t: now() + 10 * 60 * 1000 }; return; }   // 0 可能是还在排队查,10 分钟后再问
+                dbsMem[x.k] = { s: s[i] };
+                x.c.badge = dbsBadge(s[i]);
+                try { x.cb(x.i, x.c.badge, x.c); } catch (e) { }
+            });
+        }, function (e) { if (e && e.status === 404) dbsOff = true; });
+    }
+    // 搜索卡的分:dbs = 准的那几家取中位数;dbx = 旧一点的,至少两家差不多、没有谁差 1 分以上才算(与网页版 DgScores.of 同)
+    function dbsOf(sources) {
+        var a = [], b = [];
+        function med(l) { l.sort(function (x, y) { return x - y; }); return l[Math.floor(l.length / 2)]; }
+        TV.each(sources || [], function (s) { if (s && s.dbs > 0) a.push(s.dbs); else if (s && s.dbx > 0) b.push(s.dbx); });
+        if (a.length) return med(a);
+        var m = b.length > 1 ? med(b) : 0;
+        return m && b[b.length - 1] - b[0] <= 1.0001 && b.filter(function (x) { return Math.abs(x - m) <= 0.3001; }).length > 1 ? m : 0;
+    }
+    P.dbsOf = dbsOf;
+
     // TMDB 条目 → 卡片
     function tmdbCard(it, media) {
         var m = (it.media_type === 'movie' || it.media_type === 'tv') ? it.media_type : media;
         var d = str(it.release_date || it.first_air_date);
+        var title = str(it.title || it.name).trim(), mem = dbsMem[dbsKey({ title: title, year: d.slice(0, 4), media: m || 'tv' })];
         return {
-            title: str(it.title || it.name).trim(), poster: api.img(it.poster_path), year: d.slice(0, 4),
-            badge: it.vote_average > 0 ? (Math.round(it.vote_average * 10) / 10).toFixed(1) : '', note: '',
+            title: title, poster: api.img(it.poster_path), year: d.slice(0, 4),
+            badge: mem && mem.s > 0 ? dbsBadge(mem.s) : it.vote_average > 0 ? (Math.round(it.vote_average * 10) / 10).toFixed(1) : '', note: '',
             kind: 'tmdb', tmdbId: it.id, media: m || 'tv', original: str(it.original_title || it.original_name),
             key: 'tmdb:' + (m || 'tv') + ':' + it.id
         };
@@ -827,6 +876,29 @@
             return l.map(function (x) { return { title: String(x.title), poster: api.img(x.poster_path), year: String(x.year || ''), kind: 'title', key: 'pop:' + x.title }; });
         });
     }
+    // 详情页「相关推荐」:网页版同一个接口。短剧不问(豆瓣上基本没有)
+    api.related = function (w) {
+        var t = String((w && w.type) || ''), kind = '';
+        if (/短剧|爽剧|爽文|现代都市|穿越|女频|男频|逆袭|甜宠|总裁|神医|战神/.test(t)) return Promise.resolve([]);
+        if (/综艺|真人秀|脱口秀/.test(t)) kind = 'variety';
+        else if (/动画片|动画电影|动漫电影|剧场版/.test(t)) kind = 'movie';
+        else if (/动漫|番剧|动画/.test(t)) kind = 'anime';
+        else if (/片$|电影/.test(t) && !/纪录|记录/.test(t)) kind = 'movie';
+        else if (/剧/.test(t)) kind = 'tv';
+        var src = [], seen = {};   // 正在看的线路(最多 3 条):服务器从资源站详情里拿豆瓣编号
+        TV.each((w && w.lines) || [], function (l) {
+            var id = String(l.vodId == null ? '' : l.vodId);
+            if (src.length >= 3 || l.kz || !/^[\w-]+$/.test(l.key || '') || !/^[\w-]+$/.test(id) || seen[l.key] || seen['#' + id]) return;
+            seen[l.key] = seen['#' + id] = 1;
+            src.push(l.key + ':' + id);
+        });
+        return TV.http('/api/related?name=' + enc(w.title) + '&year=' + enc(String(w.year || '')) + '&kind=' + kind + '&src=' + enc(src.join(',')), { noAuth: true, timeout: 20000 }).then(function (d) {
+            return ((d && d.items) || []).filter(function (x) { return x && x.name; }).map(function (x) {
+                return { title: String(x.q || x.name), poster: x.poster ? api.img(x.poster) : '', year: x.type === 'movie' ? String(x.year || '') : '', badge: dbsBadge(x.score),
+                    sub: [x.year || '', x.sub || ''].filter(Boolean).join(' · '), kind: 'title', key: 'rel:' + x.name };
+            });
+        });
+    };
     // 搜索页的热门词:大家都在看的片名,没有就 TMDB 本周热门(30 分钟缓存)
     var hotMem = null;
     api.hotWords = function () {
@@ -1017,11 +1089,13 @@
     P.reachClass = reachClass;
     function tierRank(l, env) { return SRC_TIER_RANK[profileOf(l, env).tier]; }
     // 视频速度(和网页版 SEG_PICK / _segSp 同一套):实测下载速度 ÷ 这条线路的码率,封顶 SEG_PLENTY 倍(再快也算一样快);没测过 null。
-    //   和最快那条差 SEG_NEAR 以内(15%)算差不多快
-    var SEG_PLENTY = 4, SEG_NEAR = 0.85;
+    //   和最快那条差 SEG_NEAR 以内(15%)算差不多快。封顶 2.5 和测速提前下「快」结论的门槛同一把尺(见网页版 SEG_PICK)
+    var SEG_PLENTY = 2.5, SEG_NEAR = 0.85;
     function segSp(l) { var k = l && l.segKBps; return typeof k === 'number' ? Math.min(SEG_PLENTY, k / (l.segNeed || 250)) : null; }
-    // 视频测过、够快(≥ 码率 × 3.4):别的线路速度上赢不了它,只可能赢在分级 / 分辨率
-    function segFull(l) { var v = segSp(l); return v !== null && v >= SEG_PLENTY * SEG_NEAR; }
+    // 不封顶的速度倍数,没测过 0:都够快以后同档里比真实快慢
+    function segRaw(l) { var k = l && l.segKBps; return typeof k === 'number' ? k / (l.segNeed || 250) : 0; }
+    // 视频测过、够快(≥ 码率 × 2.45,也就是到了封顶):别的线路速度上赢不了它,只可能赢在分级 / 分辨率
+    function segFull(l) { var v = segSp(l); return v !== null && v >= SEG_PLENTY * 0.98; }
     function rankKey(l, env) { var p = profileOf(l, env); return [SRC_TIER_RANK[p.tier], Math.min(2, resRankOf(env && env.resOf ? env.resOf(l, p) : resOf(l, p)))]; }
     // a 的分级更好,或分级一样、分辨率更高(只比到 1080P)(和网页版 _srcBetter 同一条)
     function betterThan(a, b, env) { var x = rankKey(a, env), y = rankKey(b, env); return x[0] !== y[0] ? x[0] < y[0] : x[1] > y[1]; }
@@ -1045,21 +1119,28 @@
         var top = -1;
         TV.each(pool_, function (s) { var v = segSp(s); if (v !== null && v > top) top = v; });
         if (top >= 0) pool_ = pool_.filter(function (s) { var v = segSp(s); return v === null || v >= top * SEG_NEAR; });
-        var meta = pool_.map(function (s) { return rankKey(s, env); }), sp = pool_.map(segSp);
+        var meta = pool_.map(function (s) { return rankKey(s, env); }), sp = pool_.map(segSp), rc = pool_.map(function (s) { return reachClass(s, env); });
         var idx = pool_.map(function (s, i) { return i; });
+        // 测过的分三等:够快在前 → 没测过 → 测过但不够快(和网页版同一条)
+        function lv(i) { return sp[i] === null ? 1 : (segFull(pool_[i]) ? 0 : 2); }
         idx = ssort(idx, function (a, b) {
-            return (meta[a][0] - meta[b][0]) || (meta[b][1] - meta[a][1]) || ((sp[a] === null ? 1 : 0) - (sp[b] === null ? 1 : 0)) || ((sp[b] || 0) - (sp[a] || 0)) || (pool_[a].latency - pool_[b].latency);
+            return (meta[a][0] - meta[b][0]) || (meta[b][1] - meta[a][1]) || (rc[a] - rc[b]) || (lv(a) - lv(b)) || ((sp[b] || 0) - (sp[a] || 0)) ||
+                (segRaw(pool_[b]) - segRaw(pool_[a])) || (pool_[a].latency - pool_[b].latency);
         });
         return pool_[idx[0]];
     }
     P.pickPreferred = pickPreferred;
     // 「视频慢」(拉分片实测跟不上码率,见 segProbe)的先不挑:本机测通的(直连 / 代理)里有不慢的就挑它,全慢才照旧
-    function autoPickIn(lines, maxClass, maxLatency, env) {
+    //   merge01:自动选最快把直连和代理当一档比速度(和网页版 _autoPickIn 同一条)
+    function autoPickIn(lines, maxClass, maxLatency, env, merge01) {
         var lim = maxLatency || 9000;
         var list = (lines || []).filter(function (s) { return typeof s.latency === 'number' && s.latency < lim; });
+        var noNa = list.filter(function (s) { return !s.segNa; });   // 视频测不通的先不挑,全是这种才照旧
+        if (noNa.length) list = noNa;
+        function band(s) { var c = reachClass(s, env); return (merge01 && c === 1) ? 0 : c; }
         function by(arr, top) {
             for (var c = 0; c <= top; c++) {
-                var cands = arr.filter(function (s) { return reachClass(s, env) === c; });
+                var cands = arr.filter(function (s) { return band(s) === c; });
                 if (cands.length) return { pick: pickPreferred(cands, env), cands: cands, cls: c };
             }
             return null;
@@ -1123,10 +1204,21 @@
         TV.each(sorted, function (l) { work.lines.push(l); });
         return work.lines;
     };
+    // 上次手动选的线路(站;和网页版同一个键 donggua_pref_site,记 30 天):没开自动选最快时,这部剧有这个站、本机测得通 → 先用它
+    function prefKey() { try { var r = JSON.parse(localStorage.getItem('donggua_pref_site') || 'null'); return (r && r.k && now() - (r.ts || 0) < 30 * 86400e3) ? String(r.k) : ''; } catch (e) { return ''; } }
+    api.setPrefLine = function (l) { try { if (l && l.key && !l.kz) localStorage.setItem('donggua_pref_site', JSON.stringify({ k: String(l.key), ts: now() })); } catch (e) { } };
     api.bestLine = function (work, maxLatency) {
         var lines = (work && work.lines) || [];
         if (!lines.length) return -1;
+        var pk = api.autoFastest() ? '' : prefKey();
+        if (pk) {
+            for (var pi = 0; pi < lines.length; pi++) {
+                var pl = lines[pi];
+                if (pl && pl.key === pk && !pl.kz && (pl.test === 'direct' || pl.test === 'proxy') && typeof pl.latency === 'number' && pl.latency < 9000 && !pl.segNa) return pi;
+            }
+        }
         var pick = autoPick(lines, 2, maxLatency) || find(lines, function (l) { return typeof l.latency === 'number' && l.latency < 9000; }) || lines[0];
+
         return lines.indexOf(pick);
     };
 
@@ -1205,6 +1297,156 @@
         }, function () { line._epsP = null; line.epsErr = true; return []; });
         return line._epsP;
     };
+
+    // <dg-title-core>
+    // 🧩 片名写法不同的同一部合成一张卡:「第1季 / 第一季」「妖神记 第五季 / 妖神记第五季」、夹零宽字符、全角半角、冒号和间隔点。
+    //   只看片名会合错 —— 实测「妖神记第1季」是 2025 年 55 集的短剧,「妖神记第一季」是 2017 年 40 集的动漫。所以写法不同的还要
+    //   年份差不到 2 年、短剧 / 非短剧一致、电影 / 剧集一致才合(首集地址去掉域名相同 = 同一份片子,直接合);
+    //   合不到一起的各留一张卡,标上「2025 · 短剧 · 55集」免得看着像重复。只有一种写法的片名完全照旧。
+    //   网页版 index.html 和电视版 tv/api.js 各有一份,内容必须一字不差(scripts/tv-api-test.mjs 会比)。只写 ES5
+    var DgTitle = (function () {
+        var C = String.fromCharCode, cache = Object.create(null), cacheN = 0;
+        var ZW = new RegExp('[' + C(0xAD) + C(0x61C) + C(0x180E) + C(0x200B) + '-' + C(0x200F) + C(0x202A) + '-' + C(0x202E) +
+            C(0x2060) + '-' + C(0x2069) + C(0xFE00) + '-' + C(0xFE0F) + C(0xFEFF) + ']', 'g');
+        var SEP = new RegExp('[\\s:' + C(0xB7) + C(0x30FB) + C(0x2022) + C(0x2027) + ']+', 'g');
+        var DIG = { '零': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9 };
+        function num(s) {
+            if (/^[0-9]+$/.test(s)) return parseInt(s, 10);
+            if (s.length === 1 && s !== '十') return DIG[s];
+            var m = /^([一二两三四五六七八九]?)十([一二三四五六七八九]?)$/.exec(s);
+            return m ? (m[1] ? DIG[m[1]] : 1) * 10 + (m[2] ? DIG[m[2]] : 0) : -1;
+        }
+        // 片名 → 比较用的键(不显示)
+        function key(raw) {
+            var r = String(raw == null ? '' : raw), s = cache[r];
+            if (s !== undefined) return s;
+            s = r.replace(ZW, '');
+            if (s.normalize) s = s.normalize('NFKC');
+            s = s.toLowerCase().replace(SEP, '').replace(/第([0-9]+|[零一二两三四五六七八九十]+)([季部期辑])/g, function (m, n, u) {
+                var v = num(n);
+                return v >= 0 ? '第' + v + u : m;
+            });
+            if (!s) s = r;
+            if (++cacheN > 6000) { cache = Object.create(null); cacheN = 0; }
+            cache[r] = s;
+            return s;
+        }
+        function same(a, b) { return key(a) === key(b); }
+        function dirty(n) {
+            if (n.replace(ZW, '') !== n || /^\s|\s$/.test(n)) return 2;
+            return /[一-龥]\s|\s[一-龥]/.test(n) ? 1 : 0;
+        }
+        function sigOf(it) {
+            var roads = String(it.vod_play_url || '').split('$$$'), road = '', i;
+            for (i = 0; i < roads.length && !road; i++) if (/\.m3u8/i.test(roads[i])) road = roads[i];
+            for (i = 0; i < roads.length && !road; i++) if (roads[i].trim()) road = roads[i];
+            var list = road.split('#').filter(function (e) { return e.trim(); }), first = list[0] || '', rem = String(it.vod_remarks || '');
+            var u = (first.indexOf('$') >= 0 ? first.slice(first.indexOf('$') + 1) : first).trim(), p = '';
+            if (/^https?:\/\//i.test(u)) { p = u.replace(/^https?:\/\/[^\/]+/i, '').split('?')[0]; if (p.split('/').filter(Boolean).length < 2) p = ''; }
+            var eps = list.length, m = eps ? null : /(\d{1,4})\s*[集话話期]/.exec(rem), ym = /(19|20)\d{2}/.exec(String(it.vod_year || '')), t = String(it.type_name || '');
+            if (m) eps = parseInt(m[1], 10);
+            return {
+                y: ym ? parseInt(ym[0], 10) : 0, eps: eps, uk: p,
+                movie: eps > 0 && eps <= 2 && !/[集话話期]/.test(rem),
+                short: t ? (/短剧|微剧|爽文|反转|女频|男频|脑洞|穿越|都市|漫剧|动态漫/.test(t) ? 1 : 0) : -1
+            };
+        }
+        function add(w, it, s) {
+            w.items.push(it);
+            if (s.y) { w.ys.push(s.y); w.yc[s.y] = (w.yc[s.y] || 0) + 1; }
+            if (s.eps) { w.en++; if (s.movie) w.mv++; if (s.eps > w.eps) w.eps = s.eps; w.ec[s.eps] = (w.ec[s.eps] || 0) + 1; }
+            if (s.short >= 0) w.sh[s.short]++;
+            if (s.uk) w.uks[s.uk] = 1;
+        }
+        function isShort(w) { return w.sh[1] > w.sh[0] ? 1 : w.sh[0] ? 0 : -1; }
+        function fits(s, w) {
+            if (s.uk && w.uks[s.uk]) return true;
+            var ws = isShort(w), i, d = 99;
+            if (s.short >= 0 && ws >= 0 && s.short !== ws) return false;
+            var wm = w.mv * 2 > w.en;
+            if (s.eps && w.en && s.movie !== wm && (s.movie ? w.eps : s.eps) > 3) return false;   // 1 集的和好几十集的不是一部(1 集 / 2 集的分不出,不拦)
+            if (!s.y || !w.ys.length) return true;
+            for (i = 0; i < w.ys.length; i++) d = Math.min(d, Math.abs(w.ys[i] - s.y));
+            return d < 2;
+        }
+        function labelOf(w) {
+            var y = 0, n = 0, e = 0, en = 0, k, a = [];
+            for (k in w.yc) if (w.yc[k] > n || (w.yc[k] === n && +k > y)) { n = w.yc[k]; y = +k; }
+            if (y) a.push(String(y));
+            if (isShort(w) === 1) a.push('短剧');
+            for (k in w.ec) if (w.ec[k] > en || (w.ec[k] === en && +k > e)) { en = w.ec[k]; e = +k; }   // 集数写最多线路是的那个(一条挂了全剧的不算数)
+            if (e) a.push((w.mv * 2 > w.en ? '全' : '') + e + '集');
+            return a.join(' · ');
+        }
+        // 同一个键、几种写法:从最干净的写法开始(没空格 / 零宽 → 中文数字 → 条数多),后面的写法逐条看合不合得上
+        function merge(byName) {
+            var names = Object.keys(byName).sort(function (a, b) {
+                var A = /第\s*[0-9０-９]+\s*[季部期辑]/.test(a) ? 1 : 0, B = /第\s*[0-9０-９]+\s*[季部期辑]/.test(b) ? 1 : 0;
+                return (dirty(a) - dirty(b)) || (A - B) || (byName[b].length - byName[a].length) || (a.length - b.length) || (a < b ? -1 : 1);
+            });
+            var works = [];
+            names.forEach(function (n) {
+                var snap = works.slice(), to = [], cnt = [], rest = [], best = -1;
+                // 先全部按「加这一种写法之前」的样子判完再放进去:结果和到达顺序无关
+                byName[n].forEach(function (it) {
+                    var s = sigOf(it), hit = -1, i;
+                    var blank = !s.y && !s.eps && s.short < 0;
+                    if (!blank) for (i = 0; i < snap.length && hit < 0; i++) if (fits(s, snap[i])) hit = i;
+                    if (hit >= 0) { cnt[hit] = (cnt[hit] || 0) + 1; if (best < 0 || cnt[hit] > cnt[best]) best = hit; }
+                    to.push({ it: it, s: s, hit: hit, blank: blank });
+                    if (hit < 0 && !blank) rest.push(it);
+                });
+                var fresh = null;
+                function own() { if (!fresh) { fresh = { name: n, items: [], ys: [], yc: {}, ec: {}, en: 0, mv: 0, eps: 0, sh: [0, 0], uks: Object.create(null) }; works.push(fresh); } return fresh; }
+                to.forEach(function (x) {
+                    // 什么都不知道的(没年份、没集数、没类型)跟着同写法的大多数走
+                    var w = x.hit >= 0 ? snap[x.hit] : x.blank && snap.length && rest.length <= (best >= 0 ? cnt[best] : 0) ? snap[Math.max(best, 0)] : own();
+                    add(w, x.it, x.s);
+                });
+            });
+            return works.map(function (w) { return { name: w.name, items: w.items, label: works.length > 1 ? labelOf(w) : '' }; });
+        }
+        // 搜索结果 → [{ name(卡片显示的片名,一定是其中某条的原名), items, label }],组内保持到达顺序
+        function groups(list) {
+            var by = Object.create(null), order = [], out = [];
+            (list || []).forEach(function (it) {
+                if (!it) return;
+                var k = key(it.vod_name), n = String(it.vod_name);
+                if (!by[k]) { by[k] = { names: Object.create(null), n: 0, items: [], name: it.vod_name }; order.push(k); }
+                var e = by[k];
+                if (!e.names[n]) { e.names[n] = []; e.n++; }
+                e.names[n].push(it); e.items.push(it);
+            });
+            order.forEach(function (k) {
+                var e = by[k];
+                if (e.n < 2) { out.push({ name: e.name, items: e.items, label: '' }); return; }
+                merge(e.names).forEach(function (w) {
+                    // 放回到达顺序(合进来的写法排在一起,去重「先到的留下」会和以前不一样)
+                    w.items = e.items.filter(function (it) { return w.items.indexOf(it) >= 0; });
+                    out.push(w);
+                });
+            });
+            return out;
+        }
+        // 刷新 / 补齐线路:从搜到的里面挑出「这张卡」的那些。mine = 已经知道属于这张卡的条目;
+        //   片名键不同的(番剧规则源的另一种叫法)原样留着。认不出就只留片名一字不差的
+        function pick(list, name, mine) {
+            var sm = [], other = [], g = null, bn = 0;
+            list.forEach(function (it) { (same(it.vod_name, name) ? sm : other).push(it); });
+            var gs = groups(sm);
+            gs.forEach(function (x) {
+                var n = mine ? x.items.filter(mine).length : 0;
+                if (n > bn) { bn = n; g = x; }
+            });
+            if (!g) gs.forEach(function (x) { if (!g && x.name === name) g = x; });
+            if (!g && gs.length === 1) g = gs[0];
+            var keep = g ? g.items : sm.filter(function (it) { return String(it.vod_name || '').trim() === String(name || '').trim(); });
+            return list.filter(function (it) { return keep.indexOf(it) >= 0 || other.indexOf(it) >= 0; });
+        }
+        return { key: key, same: same, groups: groups, pick: pick };
+    })();
+    // </dg-title-core>
+    P.DgTitle = DgTitle;
 
     // ---------- 搜索结果 → 作品(移植 splitSameNameWorks + groupedList) ----------
     function splitSameNameWorks(items) {
@@ -1358,22 +1600,17 @@
     function isDefaultPic(url) { var u = str(url); return !u || u.indexOf('mac_default') >= 0 || u.indexOf('nopic') >= 0; }
     // 移植 groupedList(不含 Kazumi 片名吸附 _kzSnapGroups:要 kz-titlematch.js,电视版没加载)→ [{ name, pic, _work, _workSig, _workLabel, sources }]
     function groupList(rawList) {
-        var groups = Object.create(null);
-        TV.each(rawList || [], function (item) {
-            var name = item.vod_name;
-            if (!groups[name]) groups[name] = { name: name, pic: item.vod_pic, items: [] };
-            if (isDefaultPic(groups[name].pic) && !isDefaultPic(item.vod_pic)) groups[name].pic = item.vod_pic;
-            groups[name].items.push(item);
-        });
         var out = [];
-        keysOf(groups).forEach(function (k) {
-            var g = groups[k];
+        // 写法不同的同一部(第1季 / 第一季、带空格、零宽字符)合成一张卡,见 DgTitle
+        DgTitle.groups(rawList).forEach(function (g) {
+            var own = find(g.items, function (it) { return it.vod_name === g.name && !isDefaultPic(it.vod_pic); }) || find(g.items, function (it) { return !isDefaultPic(it.vod_pic); });
+            g.pic = own ? own.vod_pic : g.items[0].vod_pic;
             splitSameNameWorks(g.items).forEach(function (w) {
                 if (!w.items.length) return;
                 var pic = g.pic;
                 if (w.label) { var p = find(w.items, function (it) { return !isDefaultPic(it.vod_pic); }); pic = p ? p.vod_pic : ''; }
                 out.push({
-                    name: g.name, pic: pic, _work: w.work, _workSig: w.sig, _workLabel: w.label,
+                    name: g.name, pic: pic, _work: w.work, _workSig: w.sig, _workLabel: w.label || g.label,
                     sources: w.items.map(function (item) { return assign({}, item, { latency: item.latency || 999 }); })
                 });
             });
@@ -1403,7 +1640,7 @@
         var w = {
             title: str(g.name), poster: isDefaultPic(g.pic) ? '' : str(g.pic), year: ym ? ym[0] : '',
             type: first('type_name'), area: first('vod_area'), desc: stripHtml(first('vod_content')).slice(0, 400), remarks: first('vod_remarks'),
-            sig: g._workSig || '', label: g._workLabel || '',
+            sig: g._workSig || '', label: g._workLabel || '', score: /解说|预告|花絮/.test(str(g.name)) ? 0 : dbsOf(srcs),
             lines: srcs.map(buildLine), key: str(g.name) + '|' + (g._workSig || ''), group: g
         };
         return w;
@@ -1412,7 +1649,7 @@
     api.workCard = function (w) {
         return {
             title: w.title, poster: api.img(w.poster), year: w.year, note: w.remarks ? w.remarks.slice(0, 10) : '',
-            badge: w.lines.length + ' 线', sub: w.label || [w.year, w.type].filter(Boolean).join(' · '),
+            badge: w.lines.length + ' 线', sub: (w.score ? '豆瓣 ' + w.score.toFixed(1) + ' · ' : '') + (w.label || [w.year, w.type].filter(Boolean).join(' · ')),
             kind: 'work', work: w, key: 'work:' + w.key
         };
     };
@@ -1510,7 +1747,7 @@
     function pickWork(works, title, o) {
         o = o || {};
         var t = normTitle(title), orig = normTitle(o.original), y = parseInt(o.year, 10) || 0;
-        var exact = works.filter(function (w) { var n = normTitle(w.title); return n === t || (orig && n === orig); });
+        var exact = works.filter(function (w) { var n = normTitle(w.title); return n === t || (orig && n === orig) || DgTitle.same(w.title, title); });
         if (exact.length) {
             var score = function (w) {
                 var s = 0, wy = parseInt(w.year, 10) || 0;
@@ -1755,14 +1992,43 @@
     //   跟不跟得上 = 速度 ≥ 这一片的码率 × 1.3(拿不到大小按 250KB/s)。结果按站存 1 小时(晚高峰要重测,白天的不算数)。
     //   「视频慢」的:自动选线先挑不慢的、同组排后、线路面板标出来。一次 2 条(分片排队一条条拉),最多 8 条;离开详情页(开播 / 返回)马上停,不和播放抢带宽
     var SEG_KEY = 'donggua_seg_speed', SEG_TTL = 3600 * 1000, SEG_BYTES = 512 * 1024, SEG_CAP = 4 * 1024 * 1024, SEG_MS = 4000, SEG_NEED = 250, SEG_MAX = 8;
+    //   本机这一小时没测过的站:用同一国家别的用户这一小时测的(和网页版 _segGet 同一条,带 shared:true;后台测速照样在本机量一次)
+    var segShared = null;
     function segGet(siteKey) {
         if (!siteKey) return null;
         var r = (lsJSON(SEG_KEY, {}) || {})[siteKey];
         // kbps ≥ 99999 = 旧版「一下子全到、测不出具体数」的记号:不认,重测出真数字
-        return (r && typeof r.kbps === 'number' && r.kbps < 99999 && now() - (r.ts || 0) < SEG_TTL) ? r : null;
+        if (r && typeof r.kbps === 'number' && r.kbps < 99999 && now() - (r.ts || 0) < SEG_TTL) return r;
+        var S = segShared, x = (S && S.sites && Object.prototype.hasOwnProperty.call(S.sites, siteKey)) ? S.sites[siteKey] : null;
+        return (x && typeof x.kbps === 'number' && now() - (S.at || 0) < SEG_TTL) ? { kbps: x.kbps, need: x.need || SEG_NEED, ts: S.at, shared: true, n: x.n || 0 } : null;
     }
-    function segSet(siteKey, r) {
+    // 拉同一国家这一小时的视频测速(GET /api/seg-speed;国家看 Cloudflare 的 cf-ipcountry),10 分钟最多一次;拿不到照常本机测
+    function segSharedLoad() {
+        var S = segShared;
+        if (S && (S.loading || now() - (S.at || 0) < 600000)) return;
+        segShared = { at: (S && S.at) || 0, sites: (S && S.sites) || {}, loading: true };
+        TV.http('/api/seg-speed', { noAuth: true, timeout: 6000 }).then(function (j) {
+            segShared = (j && j.sites && typeof j.sites === 'object') ? { at: now(), sites: j.sites, loading: false } : { at: now(), sites: {}, loading: false };
+        }, function () { segShared = { at: now(), sites: {}, loading: false }; });
+    }
+    api.segSharedLoad = segSharedLoad;
+    // 本机实测的交给服务器汇总(攒 8 秒一起发);从服务器拿来的不交
+    var segRepQ = [], segRepT = 0;
+    function segReport(k, r, src) {
+        if (!k || !r || !(r.kbps > 0) || r.kbps >= 99999 || r.shared) return;
+        segRepQ.push({ k: k, kbps: Math.round(r.kbps), need: Math.round(r.need || SEG_NEED), src: src === 'play' ? 'play' : 'probe' });
+        if (segRepQ.length > 60) segRepQ.splice(0, segRepQ.length - 60);
+        if (segRepT) return;
+        segRepT = setTimeout(function () {
+            segRepT = 0;
+            var items = segRepQ.splice(0, segRepQ.length);
+            if (items.length) postJ('/api/seg-speed/report', { items: items }, 10000).then(null, function () { });
+        }, 8000);
+    }
+    //   src:'probe' / 'play' = 本机实测(交给服务器汇总);不给 = 卡顿换线时硬标的「慢」(不交)
+    function segSet(siteKey, r, src) {
         if (!siteKey || !r) return;
+        if (src) segReport(siteKey, r, src);
         var t = now(), m = lsJSON(SEG_KEY, {}) || {};
         m[siteKey] = { kbps: r.kbps, need: r.need, ts: t };
         keysOf(m).forEach(function (k) { if (!m[k] || t - (m[k].ts || 0) > SEG_TTL) delete m[k]; });
@@ -1770,6 +2036,7 @@
     }
     function applySeg(l, r) {
         l.segNa = false;
+        l.segShared = !!(r && r.shared);
         if (!r) { l.segKBps = null; l.segNeed = null; l.slow = false; return; }
         l.segKBps = r.kbps;
         l.segNeed = r.need || SEG_NEED;
@@ -1795,10 +2062,11 @@
     P.speedText = speedText;
     P.speedClass = speedClass;
     // 播放器实际拉分片的速度(play.js FRAG_LOADED / 卡顿换线时):记进视频测速缓存,下次选线不用另测
-    api.noteSpeed = function (line, r) {
+    //   src:'play' = 播放器实际拉的整片(交给服务器汇总);卡顿换线硬标的慢不给 src
+    api.noteSpeed = function (line, r, src) {
         if (!line || !line.key || line.kz || !r || typeof r.kbps !== 'number') return;
         var x = { kbps: Math.round(r.kbps), need: Math.round(r.need || SEG_NEED) };
-        segSet(line.key, x);
+        segSet(line.key, x, src);
         applySeg(line, x);
     };
     // 媒体清单中间那一片 + 它的时长(和网页版 _segMid 同一套)。
@@ -1853,7 +2121,7 @@
                 done = true; clearInterval(tick);
                 try { x.onprogress = x.onload = x.onerror = null; x.abort(); } catch (e) { }
                 if (bg) bg.bytes += bl;
-                if (!ok) { resolve(null); return; }
+                if (!ok || !bl) { resolve(null); return; }   // 4 秒连首字节都没等到:量不出,没结论(不记成 0K/s、标红 1 小时;和网页版同一条)
                 var kbps;
                 if (bl < 32 * 1024) kbps = bl / 1024 / (Math.max(now() - t0, 1) / 1000);
                 else if (tl - t1 < 50) kbps = bl / 1024 / (Math.max(tl - t0, 50) / 1000);   // 一下子全到了:从发请求算起(含首字节等待),给真数字
@@ -1889,8 +2157,8 @@
     }
     // 一条线路:第一集的清单(要代理的走代理,主清单跟到码率最高的子清单)→ 中间一片 → 拉开头。分片和播放时同一条路(https 页上的 http 分片经 worker)。
     //   bg(播放时后台测,见 api.segBackground):不为它去问服务器要详情;轮到拉分片时先等 bg.go()(播放器没在拉、缓冲够),拉着时让着播放(segSlice)
+    //   继续观看(历史同步来的)线路没有选集地址:要一次详情(只拉站点接口,不拉 m3u8;后台一次一条)
     function segProbe(l, alive, bg) {
-        if (bg && !l.playUrl) return Promise.resolve(null);
         var p = l.playUrl ? Promise.resolve(l.playUrl) : detailOf(l).then(function (v) { return v ? String(v.vod_play_url || '') : ''; });
         return p.then(function (pu) {
             var ep = pickRoad(pu || '').split('#')[0].split('$'), u = ep.length > 1 ? ep[1] : ep[0];
@@ -1942,7 +2210,7 @@
             return Promise.all(batch.map(function (l) {
                 return segProbe(l, alive).then(function (r) {
                     if (!r || !alive()) return;
-                    segSet(l.key, r);
+                    segSet(l.key, r, 'probe');
                     TV.each(lines, function (x) { if (x.key === l.key) applySeg(x, r); });
                     onLine(l);
                 });
@@ -1959,8 +2227,10 @@
     //   1 小时内测过的不重测(donggua_seg_speed,网页和电视共用);不知道片源地址的不测(不为测速去问服务器要详情);
     //   每个播放页最多 20MB、这个页面最多 40MB,省流量模式 / 2G 不测。测不出来的(网络错 / 4xx / 超时)什么都不标,不算慢。
     //   o.gate(warmOnly) / o.keep() / o.busy():播放器那边的判断(play.js session.bgGate / bgKeep / bgBusy);o.onLine(l):测出(或从缓存套上)一条。返回 { stop() }
-    var segBgUsed = 0;
+    //   流量:每次打开播放器最多 20MB、每小时最多 40MB(电视页一开就是一整晚,不能测两三部就再也不测)
+    var segBgUsed = 0, segBgUsedT = 0;
     function segBackground(lines, o) {
+        segSharedLoad();
         var PP = (TV.play && TV.play._pure) || {}, K = PP.SEGBG || null, trust = PP.segBgTrust || function (r) { return !!r; };
         var dead = false, done = false, t0 = 0, warm = false, busy = false, nextT = 0, bytes = 0, tries = {}, fails = {}, later = {}, out = {}, ok = 0, bad = 0, timer = 0;
         if (!K || !o || !o.gate || !o.keep) return { stop: function () { } };
@@ -1974,10 +2244,11 @@
                 var l = lines[i], k = l && l.key;
                 if (!k || out['$' + k] || (o.skip && o.skip(l))) continue;
                 if (l.kz || l.kzMismatch || !(l.test === 'direct' || l.test === 'proxy') || !(typeof l.latency === 'number' && l.latency < 9000)) continue;
-                if (typeof l.segKBps === 'number') { out['$' + k] = 1; continue; }
+                if (isGuest() && hdLocked(l)) { out['$' + k] = 1; continue; }   // 没登录看不了的 2K / 4K 不测
+                if (typeof l.segKBps === 'number' && !l.segShared) { out['$' + k] = 1; continue; }
                 var c = segGet(k);
-                if (c) { out['$' + k] = 1; applyAll(k, c); note(l); continue; }
-                if (!l.playUrl) { out['$' + k] = 1; continue; }
+                if (c && !c.shared) { out['$' + k] = 1; applyAll(k, c); note(l); continue; }
+                if (c && typeof l.segKBps !== 'number') { applyAll(k, c); note(l); }   // 同一国家别人测的:先显示,本机照样量一次
                 if (later['$' + k]) { if (!defer) defer = l; continue; }
                 return l;
             }
@@ -2004,10 +2275,10 @@
                 });
             };
             return segProbe(l, function () { return !dead; }, bg).then(function (r) {
-                bytes += bg.bytes; segBgUsed += bg.bytes;
+                bytes += bg.bytes; segBgUsed += bg.bytes; if (!segBgUsedT) segBgUsedT = now();
                 if (dead) return;
                 if (r && !trust(r)) { r = null; bg.yielded = true; }   // 播放器同时拉了不少、量出来偏低的「慢」:这回不算
-                if (r) { r = { kbps: r.kbps, need: r.need }; segSet(k, r); out['$' + k] = 1; ok++; applyAll(k, r); note(l); return; }
+                if (r) { r = { kbps: r.kbps, need: r.need }; segSet(k, r, 'probe'); out['$' + k] = 1; ok++; applyAll(k, r); note(l); return; }
                 // 没测成(和网页版同一条):让给播放了、或第一次真没拉下来(可能是一时的网络问题)→ 排到最后稍后再测(每条最多试 3 回)
                 var real = !bg.yielded && !bg.vague, nf = (fails['$' + k] || 0) + (real ? 1 : 0);
                 fails['$' + k] = nf;
@@ -2028,9 +2299,15 @@
                 warm = true;
             }
             if (!o.gate()) return;
+            if (segBgUsedT && now() - segBgUsedT > 3600e3) { segBgUsed = 0; segBgUsedT = 0; }
             if (bytes >= K.NAV_BYTES || segBgUsed >= K.PAGE_BYTES) { finish('视频测速:后台测速到流量上限,不再测'); return; }
             var l = next();
-            if (!l) { finish((ok || bad) ? '视频测速:后台测完,测出 ' + ok + ' 条,没测出 ' + bad + ' 条' : ''); return; }
+            if (!l) {
+                // 详情页还在测延迟(播放器下面没销毁):还有没测完的线路可能变成直连 / 代理,先别收工,过几秒再看
+                if (find(lines, function (x) { return !!x && !x.kz && (!!x._pend || x.latency === '...'); })) { nextT = now() + 3000; return; }
+                finish((ok || bad) ? '视频测速:后台测完,测出 ' + ok + ' 条,没测出 ' + bad + ' 条' : '');
+                return;
+            }
             busy = true;
             var fin = function () { busy = false; nextT = now() + 300; };
             one(l).then(fin, fin);
@@ -2045,7 +2322,7 @@
     //   (速度封顶 4 倍,够快以后比的是分级)。best 自己没测过排第一。还在测延迟(l._pend)、可能比它好的线路 → pend(等它们测完,最多到开测满 4 秒)。
     //   测不了的(番剧源 / 服务器档 / 清单 ≥3 秒 / 这次测过没结论的 tried)不测,按现有的挑
     function segPlan(lines, tried, env) {
-        var r = autoPickIn(lines, 2, undefined, env);
+        var r = autoPickIn(lines, 2, undefined, env, true);
         if (!r || !r.pick) return { best: null, todo: [], pend: false };
         var best = r.pick;
         function can(l) {
@@ -2077,7 +2354,7 @@
                 active--; run[k] = null;
                 if (!r) { tried[k] = 1; return; }
                 if (!alive()) return;
-                segSet(l.key, r);
+                segSet(l.key, r, 'probe');
                 TV.each(lines, function (x) { if (x.key === l.key) applySeg(x, r); });
                 onLine(l);
             }, function () { active--; run[k] = null; tried[k] = 1; });
@@ -2104,12 +2381,29 @@
             })();
         });
     }
+    // 换集时换到更快的线路(和网页版 _epFasterLine 同一条;只在开着自动选最快、这一部没手动选过线路时):现在这条实测 <码率 2 倍,
+    //   另一条有这一集、分级不比它差、本机测通、测过够快(≥2.45 倍)→ 返回它的下标,否则 -1
+    api.fasterLine = function (work, curIdx, epName) {
+        var lines = (work && work.lines) || [], cur = lines[curIdx];
+        if (!api.autoFastest() || !cur || cur.kz) return -1;
+        var v = segSp(cur);
+        if (v === null || v >= 2) return -1;
+        var cands = lines.filter(function (l) {
+            return l !== cur && l.key !== cur.key && !l.kz && !l.kzMismatch && !l.segNa && (l.test === 'direct' || l.test === 'proxy') && typeof l.latency === 'number' && l.latency < 3000 &&
+                segFull(l) && !hdLocked(l) && tierRank(l) <= tierRank(cur) &&
+                (!epName || (l.eps && l.eps.length ? api.matchEp(l, epName, -1) >= 0 : api.hasEp(l, epName) !== false));
+        });
+        var p = cands.length ? pickPreferred(cands) : null;
+        return p ? lines.indexOf(p) : -1;
+    };
     // 自动选最快测完以后挑哪条:就是现在的 bestLine(视频速度为主,见 pickPreferred)
     api.fastestLine = function (work) { return api.bestLine(work); };
     P.segPick = segPick;
     // 「自动选最快」开关(和网页版同一个键;登录了同步账号的随账号走:user_settings.autoFastest)
-    api.autoFastest = function () { try { return localStorage.getItem('donggua_auto_fastest') === 'true'; } catch (e) { return false; } };
+    //   会员功能(和网页版一样):开放访问没登录的(isGuest)一律当关着,以前本机开过的也不生效
+    api.autoFastest = function () { if (isGuest()) return false; try { return localStorage.getItem('donggua_auto_fastest') === 'true'; } catch (e) { return false; } };
     api.setAutoFastest = function (on) {
+        if (isGuest()) return;
         try { localStorage.setItem('donggua_auto_fastest', on ? 'true' : 'false'); } catch (e) { }
         if (isSync()) postJ('/api/settings/push', { token: token(), settings: { autoFastest: !!on } }, 10000).then(null, function () { });
     };
@@ -2129,6 +2423,7 @@
     //   opts.video:清单测完再测视频(segRun;详情页开,别的地方不开)。opts.alive():还该不该继续测视频(详情页传「还在详情页」)
     //   opts.fastest:「自动选最快」—— 打开就开始按视频速度挑(segPick,和测延迟一起跑;1 小时内测过的直接用),挑好调 opts.onFastest()
     api.testLines = function (work, onUpdate, opts) {
+        segSharedLoad();   // 同一国家这一小时的视频测速(10 分钟最多拉一次)
         opts = opts || {};
         var dead = false, lines = (work && work.lines) || [];
         function cb(l, fin) { if (!dead && onUpdate) { try { onUpdate(l, !!fin); } catch (e) { log('onUpdate', e); } } }

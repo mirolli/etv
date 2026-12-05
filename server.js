@@ -48,6 +48,8 @@ try { kazumi = require('./lib/kazumi'); } catch (e) { console.warn('[Kazumi] 模
 // 🏷️ 资源站档案(clean/noburn/insert/unknown/ads 档位 + 分辨率 + 海外受限;前端显示 无广告/有插播/未评测/有水印):共享模块 lib/site-profiles(api/index.js 同一份)。
 //    只用于前端徽章与"同一可达档内"的选源偏好;加载失败/查询抛错只是不带徽章,绝不影响搜索与播放。
 let siteProfiles = null;
+let relevance = null;   // 🔎 搜索结果相关度(见 lib/search-relevance):资源站顺带返回的不相干片子不发给前端
+try { relevance = require('./lib/search-relevance'); } catch (e) { console.warn('[Relevance] 模块加载失败,搜索结果不过滤:', e.message); }
 try { siteProfiles = require('./lib/site-profiles'); } catch (e) { console.warn('[SiteProfiles] 模块加载失败,线路徽章已禁用:', e.message); }
 function profOf(site) {
     if (!siteProfiles) return undefined;   // undefined → JSON 里直接没有 site_profile 字段,前端回退 /api/sites 的 profiles 表
@@ -209,6 +211,10 @@ function getClientIP(req) {
         req.socket?.remoteAddress ||
         '';
 }
+// 📶 各国视频测速共享(lib/seg-speed)要知道「这个请求真是经 Cloudflare 转来的吗」才敢认 CF-IPCountry。
+//   main 没有 v2b 那套按「这一跳是谁」认 IP 的逻辑(getClientIP 直接信头),认不出真假 —— 默认不按国家分(整个站一个池子,
+//   自己部署的站本来多半是同一地区的人在用);部署在 Cloudflare 后面、源站不让直连的,设 SEG_SPEED_TRUST_CF=1 按国家分
+function viaCloudflare(req) { return process.env.SEG_SPEED_TRUST_CF === '1' && !!(req && req.headers && req.headers['cf-connecting-ip']); }
 
 /**
  * HTML 转义：用于把不可信数据(如 TMDB 标题/简介)安全地插入服务端渲染的 HTML/属性，
@@ -901,6 +907,57 @@ app.use(compression({
 }));
 
 app.use(cors());
+// 📶 各国视频测速共享(lib/seg-speed):浏览器测到的各资源站视频速度 / 码率需要交上来,按国家汇总,同一国家第一次来的人打开剧就能直接挑最快的线路。
+//    只在内存(重启清空,样本本来 1 小时就过期);服务器【绝不】替客户端拉清单 / 测视频,只汇总交上来的数。不登录也能用(没登录的人一样要选线)。
+//    国家 = CF-IPCountry,只在请求真经 Cloudflare 转来时才认(viaCloudflare,同 getClientIP 的信任链),否则 / 没这个头(本机开发)一律 'XX'。
+//    上报者 = ipKey 加进程内随机盐的哈希(模块里做,原始 IP 不存);同一 IP 只占一票,至少 2 个不同 IP 报过的站才给出中位数。
+//    站名只收站点表里有的(60 秒刷新一次的 key 集合;读不出站点表时只靠格式校验)。
+//   GET  /api/seg-speed        → { country, ttl: 秒, minReporters, sites: { 站: { kbps, need, n } } }(no-store,按国家不同不能让 CDN 缓存)
+//   POST /api/seg-speed/report { items: [{ k: 站, kbps, need, src: 'probe'|'play' }] }(最多看前 60 条)→ 一律 204
+//    这两条注册在全局 JSON 解析和通用限流前面,各自单独按 ipKey 限次:读 120 次/分钟(超了 429),报 20 次/分钟(超了也 204、只是不记);
+//    上报 body 任何 Content-Type 都按文本读(sendBeacon 发 text/plain),≤ 16KB,写坏了 / 太大 → 不记、照样 204
+const SEG_SPEED_TTL_MS = 3600 * 1000, SEG_SPEED_MIN_REPORTERS = 2;
+let _segSiteKeys = null, _segSiteKeysAt = 0;
+function segSiteKnown(k) {
+    const t = Date.now();
+    if (!_segSiteKeys || t - _segSiteKeysAt > 60 * 1000) {
+        try { _segSiteKeys = new Set(allSites().map(s => s && s.key).filter(Boolean)); _segSiteKeysAt = t; }
+        catch (e) { if (!_segSiteKeys) return true; _segSiteKeysAt = t; }   // 站点表读不出来:有旧表用旧表,从没读到过就只靠格式校验
+    }
+    return _segSiteKeys.has(k);
+}
+let segSpeedLib = null, segSpeed = null;
+try {
+    segSpeedLib = require('./lib/seg-speed');
+    segSpeed = segSpeedLib.createSegSpeedStore({ ttlMs: SEG_SPEED_TTL_MS, minReporters: SEG_SPEED_MIN_REPORTERS, isSite: segSiteKnown });
+} catch (e) { segSpeedLib = segSpeed = null; console.warn('[SegSpeed] 模块加载失败,测速共享已停用(读接口回空表):', e.message); }
+const segCountry = (req) => (viaCloudflare(req) ? String(req.headers['cf-ipcountry'] || '') : '');
+const segSpeedReadLimiter = require('express-rate-limit')({
+    windowMs: 60 * 1000, max: 120, standardHeaders: false, legacyHeaders: false, keyGenerator: (req) => ipKey(req),
+    handler: (req, res) => { res.set('Cache-Control', 'no-store'); res.status(429).json({ error: 'rate' }); }
+});
+const segSpeedReportLimiter = require('express-rate-limit')({
+    windowMs: 60 * 1000, max: 20, standardHeaders: false, legacyHeaders: false, keyGenerator: (req) => ipKey(req),
+    handler: (req, res) => { res.set('Cache-Control', 'no-store'); res.status(204).end(); }
+});
+app.get('/api/seg-speed', segSpeedReadLimiter, (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const country = segSpeedLib ? segSpeedLib.normCountry(segCountry(req)) : 'XX';
+    let sites = {};
+    if (segSpeed) { try { sites = segSpeed.snapshot(country); } catch (e) { sites = {}; } }
+    res.json({ country, ttl: Math.round(SEG_SPEED_TTL_MS / 1000), minReporters: SEG_SPEED_MIN_REPORTERS, sites });
+});
+const segSpeedText = express.text({ type: () => true, limit: '16kb' });
+app.post('/api/seg-speed/report', segSpeedReportLimiter, (req, res, next) => segSpeedText(req, res, (err) => { if (err) req.body = null; next(); }), (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (segSpeed && typeof req.body === 'string' && req.body) {
+        try {
+            const b = JSON.parse(req.body);
+            if (b && Array.isArray(b.items)) segSpeed.report(segCountry(req), ipKey(req), b.items);
+        } catch (e) { /* 写坏了就不记 */ }
+    }
+    res.status(204).end();
+});
 app.use(bodyParser.json({ limit: '5mb' }));  // 增大限制以支持历史记录同步
 
 // ========== API 速率限制 ==========
@@ -1397,6 +1454,8 @@ app.get('/api/shorts/cats', (req, res) => {
 });
 
 // 搜索一个站:正常站照旧 ?ac=detail&wd=;走索引的站 → 本地查 vod_id → ?ac=detail&ids=(一次最多 20 个)。返回形状同 fetchWithProxyFallback
+// 别名 / 演员 / 导演 / 拼音:跟着条目进搜索缓存,只在服务器上判断相关度用,发出去前去掉(relevance.strip)
+function relX(item) { const x = relevance ? relevance.extra(item) : {}; return Object.keys(x).length ? { _x: x } : {}; }
 async function siteSearchFetch(site, kw) {
     if (titleIndex && titleIndex.useFor(site)) {
         let ids = [];
@@ -1407,6 +1466,8 @@ async function siteSearchFetch(site, kw) {
     return fetchWithProxyFallback(`${site.api}?ac=detail&wd=${encodeURIComponent(kw)}`, { timeout: 8000 }, site.key);
 }
 
+let scoresLib = null;
+if (!envFlag('SCORES_DISABLE')) { try { scoresLib = require('./lib/scores'); } catch (e) { console.warn('[Scores] 模块加载失败,没有豆瓣评分:', e.message); } }
 // 对分享预览 API 应用更严格的限流
 app.use('/api/preview', previewLimiter);
 
@@ -2884,6 +2945,71 @@ app.get('/api/tmdb-proxy', async (req, res) => {
     }
 });
 
+// 🎯 播放页「相关推荐」(见 lib/related):豆瓣「喜欢这部的人也喜欢」→ 片库里有的才给 → 配 TMDB 海报;豆瓣没有 / 拉不到就用 TMDB 推荐。
+//    GET /api/related?name=&year=&kind=(movie|tv|anime|variety)&src=站:编号,站:编号(正在看的线路,拿豆瓣编号用,可空) → { from, items, pending? };
+//    pending = 豆瓣还在排队(限速,见 lib/related),先给 TMDB 的,前端过一会儿再问一次。RELATED_DISABLE=1 关
+let related = null;
+if (!envFlag('RELATED_DISABLE')) {
+    try {
+        related = require('./lib/related').createRelated({
+            httpGet: (url, o) => axios.get(url, { headers: o.headers, timeout: o.timeout, maxRedirects: 0, maxContentLength: 2 * 1024 * 1024 }),
+            tmdbGet: process.env.TMDB_API_KEY ? tmdbGetServer : null,
+            cacheGet: (k) => cacheManager.get('detail', k),
+            cacheSet: (k, v, ttl) => cacheManager.set('detail', k, v, ttl),
+            titleNames: titleIndex ? (b) => titleIndex.names(b, 30) : null,
+            detailOf: async (siteKey, id) => {
+                const site = allSites().find((s) => s.key === siteKey);
+                if (!site || (kazumi && kazumi.isKzSite(site))) return null;
+                const ck = `${site.key}_detail_${id}`, hit = cacheManager.get('detail', ck);
+                if (hit) return hit;
+                const { data } = await fetchWithProxyFallback(`${site.api}?ac=detail&ids=${encodeURIComponent(id)}`, { timeout: 8000 }, site.key);
+                const d = (data && data.list && data.list[0]) || null;
+                if (d) cacheManager.set('detail', ck, d, 3600);
+                return d;
+            },
+            log: (...a) => console.log('[Related]', ...a)
+        });
+    } catch (e) { console.warn('[Related] 模块加载失败,播放页没有相关推荐:', e.message); }
+}
+// ⭐ 海报上的豆瓣评分(见 lib/scores):只用资源站自带的分,不问豆瓣。没查过的后台慢慢查(1.2 秒一部),查到给大家共用。
+//    POST /api/scores { items: [[片名, 年份, 'movie'|'tv'], …最多 150] } → { s: [分 | 0, …] }。SCORES_DISABLE=1 关(搜索结果里的也没有)
+let scores = null;
+if (scoresLib) {
+    const SCORE_KEY = 'dbs:1:all';
+    scores = scoresLib.createScores({
+        sites: () => allSites().filter((s) => s && s.api && !(kazumi && kazumi.isKzSite(s)) && !(titleIndex && titleIndex.useFor(s))),
+        fetchList: async (s, name) => {
+            const { data } = await fetchWithProxyFallback(`${s.api}?ac=detail&wd=${encodeURIComponent(name)}`, { timeout: 8000, maxContentLength: 8 * 1024 * 1024, bg: true }, s.key);
+            if (!data || !Array.isArray(data.list)) throw new Error('不是数据');   // 拦截页 / 「暂不支持搜索」:当没问到
+            return data.list;
+        },
+        load: () => cacheManager.get('detail', SCORE_KEY),
+        save: (d) => cacheManager.set('detail', SCORE_KEY, d, 60 * 86400),
+        log: (...a) => console.log('[Scores]', ...a)
+    });
+}
+const scoresLimiter = rateLimit({ windowMs: 60 * 1000, max: 60, legacyHeaders: false, keyGenerator: (req) => ipKey(req), handler: (req, res) => res.status(429).set('Cache-Control', 'no-store').json({ s: [] }) });
+app.post('/api/scores', scoresLimiter, (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const raw = req.body && Array.isArray(req.body.items) ? req.body.items.slice(0, 150) : [];
+    const list = raw.map((a) => (Array.isArray(a) ? { name: String(a[0] || ''), year: String(a[1] || ''), type: String(a[2] || '') } : { name: '' }));
+    let s = [];
+    if (scores) { try { s = scores.get(list, ipKey(req)); } catch (e) { console.warn('[Scores]', e.message); } }
+    res.json({ s });
+});
+const relatedLimiter = rateLimit({ windowMs: 60 * 1000, max: 40, legacyHeaders: false, keyGenerator: (req) => ipKey(req), handler: (req, res) => res.status(429).set('Cache-Control', 'no-store').json({ from: '', items: [] }) });
+app.get('/api/related', relatedLimiter, async (req, res) => {
+    const name = typeof req.query.name === 'string' ? req.query.name : '';
+    let out = { from: '', items: [] };
+    const srcs = String(req.query.src || '').slice(0, 300).split(',').map((s) => s.split(':')).filter((a) => a.length === 2 && a[0] && /^[\w-]{1,40}$/.test(a[1])).slice(0, 3);
+    if (related && name.trim()) {
+        try { out = await related.find({ name, year: String(req.query.year || ''), kind: String(req.query.kind || ''), srcs }); } catch (e) { console.warn('[Related]', e.message); }
+    }
+    if (scores && out.from === 'douban') for (const it of out.items) scores.learn(it, it.score);   // 顺带拿到的真豆瓣分
+    res.set('Cache-Control', out.from === 'douban' ? 'public, max-age=21600' : 'no-store');
+    res.json(out);
+});
+
 // 远程站点配置(REMOTE_DB_URL):缓存 5 分钟内直接用,否则拉一次;拉到 → 写缓存并返回,拉不到 → null(调用方自己决定回退)。
 //   /api/sites 与收藏后台检查(lib/favorites 的 loadSites)共用:以前只有 /api/sites 会拉,重启后没人打开首页时
 //   getDB() 一直读本地模板,收藏检查把所有到期行当"站点已删除"推迟一天
@@ -4246,6 +4372,7 @@ app.get('/api/search', async (req, res) => {
         const targetSites = siteKey ? sites.filter(s => s.key === siteKey) : sites;
 
         const allResults = [];
+        const relK = relevance ? relevance.keywords(keyword, smartSearch ? generateSearchKeywords(keyword, originalTitle) : originalTitle) : [];
         const searchPromises = targetSites.map(async (site) => {
             const site_profile = profOf(site);   // 🏷️ 发出时才附加:不进 1 小时搜索缓存,改 db.json 覆盖/档案表立即生效
             if (kazumi && kazumi.isKzSite(site)) {   // 🎌 规则站:模块自带关键词策略与缓存
@@ -4265,7 +4392,9 @@ app.get('/api/search', async (req, res) => {
             }
             try {
                 const { data } = await siteSearchFetch(site, keyword);   // 关了搜索的站走本地片名索引
-                const list = data.list ? data.list.map(item => ({
+                const sc = scoresLib && data.list ? scoresLib.itemScores(data.list, site.api) : null;   // 资源站自带的豆瓣分(见 lib/scores)
+                const list = data.list ? data.list.map((item, i) => ({
+                    ...(sc ? sc[i] : null),
                     vod_id: item.vod_id,
                     vod_name: item.vod_name,
                     vod_pic: item.vod_pic,
@@ -4273,7 +4402,8 @@ app.get('/api/search', async (req, res) => {
                     type_name: item.type_name, // 刷新线路后弹幕匹配提示(分类)要用
                     vod_play_url: item.vod_play_url,
                     site_key: site.key,
-                    site_name: site.name
+                    site_name: site.name,
+                    ...relX(item)
                 })) : [];
                 cacheManager.set('search', cacheKey, { list }, 3600);
                 allResults.push(...list.map(item => ({ ...item, site_profile })));   // 缓存里的 list 保持不带档案
@@ -4282,7 +4412,9 @@ app.get('/api/search', async (req, res) => {
             }
         });
         await Promise.all(searchPromises);
-        return res.json({ list: allResults });
+        if (!relevance) return res.json({ list: allResults });
+        // 指定了一个站 = 按 vod_id 找这一部(refreshEpisodes),原样给;搜全部站的才去掉不相干的
+        return res.json({ list: siteKey ? allResults.map(relevance.strip) : relevance.filter(allResults, relK) });
     }
 
     // SSE 流式模式
@@ -4317,6 +4449,11 @@ app.get('/api/search', async (req, res) => {
         console.log(`[Smart Search] 生成关键词变体: ${searchKeywords.join(' | ')}`);
     }
 
+    // 不相干的结果拦下来(见 lib/search-relevance):对得上的马上发,像的 / 只有简介提到的等没有更好的才发
+    const relK = relevance ? relevance.keywords(keyword, originalTitle, searchKeywords) : [];
+    const sseSend = (items) => { if (!res.writableEnded) res.write(`data: ${JSON.stringify(items)}\n\n`); };
+    const gate = relevance ? relevance.createGate({ K: relK, send: sseSend }) : { push: (k, items) => sseSend(items), end() { } };
+
     // 用于跟踪已发送的结果，避免重复
     const sentVodIds = new Map(); // key: site_key_vod_id, value: true
 
@@ -4335,13 +4472,14 @@ app.get('/api/search', async (req, res) => {
                 sentVodIds.set(globalKey, true);
                 return true;
             });
-            if (items.length > 0) res.write(`data: ${JSON.stringify(items)}\n\n`);
+            if (items.length > 0) gate.push(site.key, items);
             return items;
         }
         // 对每个站点，尝试所有关键词变体
         const allResults = [];
+        const kws = searchKeywords.slice();
 
-        for (const kw of searchKeywords) {
+        for (const kw of kws) {
             const cacheKey = `${site.key}_${kw}`;
             const cached = cacheManager.get('search', cacheKey);
 
@@ -4362,7 +4500,9 @@ app.get('/api/search', async (req, res) => {
                         console.log(`[SSE Search] ${site.name} 通过代理获取结果`);
                     }
 
-                    const list = data.list ? data.list.map(item => ({
+                    const sc = scoresLib && data.list ? scoresLib.itemScores(data.list, site.api) : null;
+                    const list = data.list ? data.list.map((item, i) => ({
+                        ...(sc ? sc[i] : null),
                         vod_id: item.vod_id,
                         vod_name: item.vod_name,
                         vod_pic: item.vod_pic,
@@ -4371,7 +4511,8 @@ app.get('/api/search', async (req, res) => {
                         type_name: item.type_name,
                         vod_content: item.vod_content,
                         vod_play_from: item.vod_play_from,
-                        vod_play_url: item.vod_play_url
+                        vod_play_url: item.vod_play_url,
+                        ...relX(item)
                     })) : [];
 
                     // 缓存结果 (1小时)
@@ -4384,6 +4525,11 @@ app.get('/api/search', async (req, res) => {
                         console.error(`[SSE Search Error] ${site.name}:`, error.message);
                     }
                 }
+            }
+            // 带逗号的片名,有的站把逗号当「或者」:回来一整批都不相干 → 换成最长的一段再搜一次
+            if (relevance && kw === searchKeywords[0] && allResults.length >= 10) {
+                const frag = relevance.fragment(kw);
+                if (frag && !kws.includes(frag) && !relevance.levels(allResults, relK).some((l) => l >= 2)) kws.push(frag);
             }
         }
 
@@ -4413,15 +4559,14 @@ app.get('/api/search', async (req, res) => {
             return false;
         });
 
-        if (newItems.length > 0) {
-            res.write(`data: ${JSON.stringify(newItems)}\n\n`);
-        }
+        if (newItems.length > 0) gate.push(site.key, newItems);
 
         return newItems;
     });
 
     // 等待所有搜索完成
     await Promise.all(searchPromises);
+    gate.end();
 
     // 发送完成事件
     res.write('event: done\ndata: {}\n\n');
@@ -4445,7 +4590,7 @@ app.post('/api/search', async (req, res) => {
     const cached = cacheManager.get('search', cacheKey);
     if (cached) {
         console.log(`[Cache] Hit search: ${cacheKey}`);
-        return res.json(cached);
+        return res.json(relevance && cached.list ? { list: cached.list.map(relevance.strip) } : cached);
     }
 
     try {
